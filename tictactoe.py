@@ -3,6 +3,8 @@ import sys
 import math
 import random
 import os
+import threading
+from client import Network
 from menu import run_menu 
 from ai import get_best_move_iterative, get_priority_moves, check_winner_fast, clear_eval_cache, WIN_CONSEC
 
@@ -291,6 +293,33 @@ def show_pause_popup():
 
     return cont_btn, menu_btn
 
+def show_waiting_popup(timeout=False, left=False):
+    """Waiting for opponent overlay"""
+    overlay = pygame.Surface((BOARD_PIXEL, BOARD_PIXEL))
+    overlay.set_alpha(220)
+    overlay.fill((250, 250, 250))
+    screen.blit(overlay, (SIDE_PANEL_WIDTH, TOP_UI_HEIGHT))
+
+    # Select message depending on state
+    if left:
+        title_text = "❌ Opponent Left the Game"
+        info_text = "Returning to main menu..."
+    elif timeout:
+        title_text = "⚠️ Connection Timeout!"
+        info_text = "Please check your connection and try again."
+    else:
+        title_text = "⏳ Waiting for Opponent..."
+        info_text = None
+
+    # Draw title
+    title = msg_font.render(title_text, True, TEXT_COLOR)
+    screen.blit(title, title.get_rect(center=(WINDOW_WIDTH // 2, WINDOW_HEIGHT // 2 - 30)))
+
+    # Draw extra info if available
+    if info_text:
+        info = small_font.render(info_text, True, TEXT_COLOR)
+        screen.blit(info, info.get_rect(center=(WINDOW_WIDTH // 2, WINDOW_HEIGHT // 2 + 20)))
+
 
 # Using a simplified check based on the global 'settings' variable:
 def play_sfx(sound_key, current_settings):
@@ -300,13 +329,25 @@ def play_sfx(sound_key, current_settings):
 
 
 # --- Game loop ---
-def run_game(vs_ai=False, saved_state=None, difficult=0, human_symbol="X", game_settings=None):
+def run_game(vs_ai=False, saved_state=None, difficult=0, human_symbol="X", game_settings=None, multiplayer=False, network=None, hosting=False, remote_symbol=None):
     global board, current_player, game_over, popup_active, pause_active, winner, ai_is_thinking, HUMAN_PLAYER, AI_PLAYER
-    
+    network = network
+    local_symbol = human_symbol
+    remote_ready = False         # client clicked continue (or host learned remote ready)
+    host_wants_restart = False   # host clicked continue and requested restart
+    waiting_for_remote = False   # local UI should show "waiting for opponent..."
+    waiting_start_time = None    # timestamp when we started waiting (ms)
+    WAIT_TIMEOUT = 5000          # ms to wait before giving up (adjustable)
+
     # Determine the AI player symbol based on the human choice
     AI_PLAYER = "O" if human_symbol == "X" else "X"
     HUMAN_PLAYER = human_symbol
-    
+
+    # # Handle synchronization
+    if multiplayer and network:
+        print("Multiplayer mode initialized.")
+        local_symbol = human_symbol
+
     # --- Initialization ---
     if saved_state:
         # Load state
@@ -413,6 +454,8 @@ def run_game(vs_ai=False, saved_state=None, difficult=0, human_symbol="X", game_
             continue_rect = show_popup(winner)
         elif pause_active:
             cont_rect, menu_rect = show_pause_popup()
+        elif multiplayer and waiting_for_remote:
+            show_waiting_popup()
 
         # --- AI TURN ---
         if vs_ai and ai_should_move and not game_over:
@@ -447,31 +490,56 @@ def run_game(vs_ai=False, saved_state=None, difficult=0, human_symbol="X", game_
 
             if popup_active and event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
                 if continue_rect.collidepoint(event.pos):
-                    # Reset board for next round
-                    board = [[" " for _ in range(BOARD_SIZE)] for _ in range(BOARD_SIZE)]
-                    game_over = False
-                    popup_active = False
-                    winner = None
-                    
-                    # --- NEW: Symbol Swap Logic for PvP ---
-                    if not vs_ai:
-                        # If the previous round started with 'X', the next round starts with 'O'
-                        # and vice versa. We swap the symbol that goes first.
-                        human_symbol = "O" if human_symbol == "X" else "X"
-                        if human_symbol == "X":
-                            players["X"]["name"] = f"Player 1 (X)"
-                            players["O"]["name"] = "Player 2 (O)"
-                        else:
-                            players["X"]["name"] = f"Player 2 (X)"
-                            players["O"]["name"] = "Player 1 (O)"
+                    if multiplayer and network:
+                        """send message to indicate a new round is starting"""
+                        waiting_for_remote = True
+                        waiting_start_time = pygame.time.get_ticks()
+                        if hosting:
+                            host_wants_restart = True
+                            network.send_msg({"type": "restart"})
+                            print("Sending message")
+                        elif not hosting:
+                            network.send_msg({"type": "restart_ack"})
+                            print("Received message")
                     else:
-                        # In AI mode, 'X' always starts the next round (or whoever is HUMAN_PLAYER)
-                        current_player = HUMAN_PLAYER
+                        # Reset board for next round
+                        board = [[" " for _ in range(BOARD_SIZE)] for _ in range(BOARD_SIZE)]
+                        game_over = False
+                        popup_active = False
+                        winner = None
+                            
+                        # --- NEW: Symbol Swap Logic for PvP ---
+                        if not vs_ai:
+                            # If the previous round started with 'X', the next round starts with 'O'
+                            # and vice versa. We swap the symbol that goes first.
+                            #TODO: synchronize player 1 and player 2's symbols to avoid confusion (online)
+                            #current problem: player 1 becomes player 2 in the next round and vice versa
+                            human_symbol = "O" if human_symbol == "X" else "X"
+                            if human_symbol == "X":
+                                players["X"]["name"] = f"Player 1 (X)"
+                                players["O"]["name"] = "Player 2 (O)"
+                            else:
+                                players["X"]["name"] = f"Player 2 (X)"
+                                players["O"]["name"] = "Player 1 (O)"
+                        else:
+                            # In AI mode, 'X' always starts the next round (or whoever is HUMAN_PLAYER)
+                            current_player = HUMAN_PLAYER
 
             elif pause_active and event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
                 if cont_rect.collidepoint(event.pos):
                     pause_active = False
                 elif menu_rect.collidepoint(event.pos):
+                    #return to the main menu
+                    #in multipler mode, close the network connection
+                    #show a message that the player has left the game and return to the menu
+                    if multiplayer and network:
+                        #TODO: inform the remote player that the game has ended due to player leaving
+                        try:
+                            network.send_msg({"type": "disconnect"})
+                        except:
+                            pass
+                        network.close()
+
                     stop_music() # Stop music when going back to main menu
                     saved_state = {
                         "board": [row[:] for row in board],
@@ -485,6 +553,13 @@ def run_game(vs_ai=False, saved_state=None, difficult=0, human_symbol="X", game_
                 if pause_rect.collidepoint(event.pos):
                     pause_active = True
                 elif exit_rect.collidepoint(event.pos):
+                    if multiplayer and network:
+                        #TODO: inform the remote player that the game has ended due to player leaving
+                        try:
+                            network.send_msg({"type": "disconnect"})
+                        except:
+                            pass
+                        network.close()
                     pygame.quit()
                     sys.exit()
                 elif not game_over and not popup_active and not pause_active and hover_cell:
@@ -495,10 +570,14 @@ def run_game(vs_ai=False, saved_state=None, difficult=0, human_symbol="X", game_
                         
                         # Check if it's the human's turn (either human vs AI, or any turn in PvP)
                         is_human_turn = not vs_ai or (vs_ai and current_player == HUMAN_PLAYER)
-                        
+                        if multiplayer:
+                            is_human_turn = (current_player == local_symbol)
+
                         if is_human_turn:
                             
                             board[y][x] = player_symbol
+                            if multiplayer:
+                                network.send_msg({"type": "move", "player": player_symbol, "x": x, "y": y})
 
                             # Play sound on successful move
                             play_sfx("place", game_settings) # 👈 SFX: PLACE
@@ -521,14 +600,122 @@ def run_game(vs_ai=False, saved_state=None, difficult=0, human_symbol="X", game_
                                     
                             pygame.display.flip()
 
+        if multiplayer and network:
+            while True:
+                msg = network.get_message()
+                if not msg:
+                    break
+                mtype = msg.get("type")
+                if mtype == "move":
+                    px, py, psym = msg["x"], msg["y"], msg["player"]
+                    if board[py][px] == " ":
+                        board[py][px] = psym
+                        play_sfx("place", game_settings)
+                        if check_win(px, py, psym):
+                            players[psym]["points"] += 1
+                            game_over = True
+                            popup_active = True
+                            winner = psym
+                            play_sfx("win", game_settings)
+                        else:
+                            current_player = "O" if psym == "X" else "X"
+                # --- Restart handshake messages ---
+                elif mtype == "restart_request":
+                    # Host -> Client: host wants to restart
+                    # Client should respond with restart_ack and then wait for restart_confirm
+                    if not hosting:
+                        network.send_msg({"type": "restart_ack"})
+                        # host will send restart_confirm once it receives this ack
+                    # If we're host and we somehow receive restart_request (rare), ignore or handle gracefully.
+
+                elif mtype == "restart_ack":
+                    # Client -> Host: client acknowledged host's request
+                    # Host responds by sending the restart_confirm and resets locally
+                    if hosting and host_wants_restart:
+                        network.send_msg({"type": "restart_confirm"})
+                        host_wants_restart = False
+                        waiting_for_remote = False
+                        waiting_start_time = None
+
+                        # Host resets game now (authoritative)
+                        board = [[" " for _ in range(BOARD_SIZE)] for _ in range(BOARD_SIZE)]
+                        game_over = False
+                        popup_active = False
+                        winner = None
+                        # (Optional) swap symbols if you want host to alternate starters
+                        print("Host: received ack -> sent restart_confirm and reset")
+
+                elif mtype == "restart_confirm":
+                    # Host -> Client: host confirms restart, client should reset now
+                    if not hosting:
+                        waiting_for_remote = False
+                        waiting_start_time = None
+
+                        board = [[" " for _ in range(BOARD_SIZE)] for _ in range(BOARD_SIZE)]
+                        game_over = False
+                        popup_active = False
+                        winner = None
+                        print("Client: received restart_confirm -> reset and continue")
+
+                elif mtype == "disconnect":
+                    print("Remote player disconnected.")
+                    waiting_for_remote = False
+                    popup_active = False
+                    pause_active = False
+                    game_over = True
+
+                    show_waiting_popup(left=True)
+                    pygame.display.flip()
+
+                    # --- Disable mouse inputs to avoid infinite loops ---
+                    pygame.event.set_blocked(pygame.MOUSEBUTTONDOWN)
+                    pygame.event.set_blocked(pygame.MOUSEBUTTONUP)
+                    pygame.event.set_blocked(pygame.MOUSEMOTION)
+                    pygame.event.clear()   # Clear all pending events
+                    # -----------------------------------------------------
+
+                    pygame.time.wait(2000)
+
+                    # --- Re-enable mouse events ---
+                    pygame.event.set_allowed(pygame.MOUSEBUTTONDOWN)
+                    pygame.event.set_allowed(pygame.MOUSEBUTTONUP)
+                    pygame.event.set_allowed(pygame.MOUSEMOTION)
+                    # -------------------------------
+
+                    print("Attempting to return to menu...")
+                    stop_music() # Stop music when going back to main menu
+                    return ("menu", None, "disconnected") # Return to menu on disconnect
+
+        # --- Timeout handling for waiting state (non-blocking) ---
+        if waiting_for_remote and waiting_start_time is not None:
+            if pygame.time.get_ticks() - waiting_start_time > WAIT_TIMEOUT:
+                # Timeout: remote didn't respond in time
+                waiting_for_remote = False
+                host_wants_restart = False
+                waiting_start_time = None
+                # show a timeout popup or overlay (non-blocking)
+                show_waiting_popup(timeout=True)   # implement this to render a message
+                pygame.display.flip()
+                pygame.time.wait(1200)  # short visual pause (optional)
+                # Now give control back to user. You can:
+                # - return to menu, or
+                # - allow retry: leave popup_active True and let user click Continue again
+                # Here we'll keep popup_active True so the user can choose:
+                popup_active = True
+                # (Optionally) notify user: "Opponent didn't respond"
+                            
         pygame.display.flip()
         clock.tick(60)
+
+    if multiplayer and network:
+        network.close()
 
 
 # --- Entry Point ---
 if __name__ == "__main__":
     saved_state = None
     in_progress = False
+    connected = False
 
     # Default settings (used for 'continue' if saved_state exists)
     last_vs_ai = False
@@ -541,7 +728,7 @@ if __name__ == "__main__":
     # play_music(game_settings) # 👈 START MUSIC
 
     while True:
-        menu_choice = run_menu(in_progress=in_progress)
+        menu_choice = run_menu(in_progress=in_progress, connected=connected)
         print(menu_choice)
 
         # After returning from menu, re-apply the music setting if it changed
@@ -584,6 +771,47 @@ if __name__ == "__main__":
                     game_settings=settings # 'X' or 'O' used to set Player 1/2 names correctly
                 )
 
+            elif mode == "multiplayer":
+            #     #menu_choice is ("multiplayer", "host")
+            #     client: wait for the server to send the data to start the game
+            #     host: send the data to the client, wait for it the respond then start the game
+
+                role = menu_choice[1]
+                network = menu_choice[2]
+                last_vs_ai = False
+                last_difficulty = 0
+
+                local_symbol = "X" if role == "host" else "O"
+                remote_symbol = "O" if role == "host" else "X"
+
+                if role == "host":
+                    network.send_msg({"type": "start", "local_symbol": local_symbol, "remote_symbol": remote_symbol})
+                    result = run_game(
+                        vs_ai=False,
+                        multiplayer=True,
+                        human_symbol=local_symbol,
+                        game_settings=settings,
+                        network=network,           # <--- pass it here
+                        hosting=True,
+                        remote_symbol=remote_symbol
+                    )
+                elif role == "join":
+                    msg = None
+                    while msg is None or msg.get("type") != "start":
+                        msg = network.get_message()
+                        
+                    if msg.get("type") == "start":
+                        result = run_game(
+                            vs_ai=False,
+                            multiplayer=True,
+                            human_symbol=local_symbol,
+                            game_settings=settings,
+                            network=network,           # <--- pass it here
+                            hosting=False,
+                            remote_symbol=remote_symbol
+                        )
+
+
         elif menu_choice == "continue" and saved_state:
             # Use last settings if continuing a game (difficulty and vs_ai are already saved in state)
             result = run_game(
@@ -600,6 +828,7 @@ if __name__ == "__main__":
         if isinstance(result, tuple) and result[0] == "menu":
             in_progress = True
             saved_state = result[1]
+            connected = False
         else:
             in_progress = False
             saved_state = None # Clear state if game finished normally

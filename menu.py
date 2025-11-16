@@ -1,5 +1,8 @@
 import pygame
 import sys
+import threading
+
+network = None
 
 pygame.init()
 
@@ -30,6 +33,7 @@ settings = {
 # --- Menu State ---
 menu_state = "main"  # "main", "settings", "howto", "mode_select", "difficulty_select", "symbol_select"
 game_in_progress = False
+connected = False
 
 # --- Global Variable to track chosen symbol for AI mode ---
 selected_mode = None
@@ -102,16 +106,99 @@ def mode_select_menu():
     screen.fill(BG_COLOR)
     draw_text_center("Select Game Mode", title_font, TITLE_COLOR, screen, 120)
 
-    pvp_btn = draw_button("Player vs Player", 260)
+    pvp_btn = draw_button("Player vs Player (Local)", 260)
     ai_btn = draw_button("Player vs Computer", 340)
-    back_btn = draw_button("Back", 460)
+    online_btn = draw_button("Online Multiplayer", 420)
+    back_btn = draw_button("Back", 520)
 
     return {
         "pvp": pvp_btn,
         "ai": ai_btn,
+        "online": online_btn,
         "back": back_btn
     }
 
+def multiplayer_menu():
+    """Choose to host or join a match"""
+    screen.fill(BG_COLOR)
+    draw_text_center("Multiplayer Setup", title_font, TITLE_COLOR, screen, 120)
+
+    host_btn = draw_button("Host a Game", 260)
+    join_btn = draw_button("Join a Game", 340)
+    back_btn = draw_button("Back", 460)
+
+    return {
+        "host": host_btn,
+        "join": join_btn,
+        "back": back_btn
+    }
+
+def enter_address():
+    """Enter the IP address of the host to join"""
+    ip_address = ""
+    input_active = True
+    clock = pygame.time.Clock()
+
+    join_btn = draw_button("Join Game", 260)
+    back_btn = draw_button("Back", 340)
+    input_rect = pygame.Rect(150, 180, 300, 50)
+    color_active = (20, 20, 20)
+    color_inactive = (20, 20, 20)
+    input_color = color_active
+
+    while True:
+        screen.fill(BG_COLOR)
+        draw_text_center("Joining a Game", title_font, TITLE_COLOR, screen, 120)
+
+        # Draw input box
+        input_color = color_active if input_active else color_inactive
+        pygame.draw.rect(screen, input_color, input_rect, 2)
+        txt_surface = pygame.font.Font(None, 40).render(ip_address, True, (20, 20, 20))
+        screen.blit(txt_surface, (input_rect.x + 5, input_rect.y + 10))
+
+        # Draw buttons
+        draw_button("Join Game", 260)
+        draw_button("Back", 340)
+
+        pygame.display.flip()
+        clock.tick(60)
+
+        for event in pygame.event.get():
+            if event.type == pygame.QUIT:
+                pygame.quit()
+                sys.exit()
+            elif event.type == pygame.MOUSEBUTTONDOWN:
+                if input_rect.collidepoint(event.pos):
+                    input_active = True
+                else:
+                    input_active = False
+                if join_btn.collidepoint(event.pos):
+                    return {"join": True, "back": False, "ip": ip_address}
+                elif back_btn.collidepoint(event.pos):
+                    return {"join": False, "back": True, "ip": ip_address}
+            elif event.type == pygame.KEYDOWN and input_active:
+                if event.key == pygame.K_RETURN:
+                    return {"join": True, "back": False, "ip": ip_address}
+                elif event.key == pygame.K_BACKSPACE:
+                    ip_address = ip_address[:-1]
+                else:
+                    ip_address += event.unicode
+
+
+def lobby_screen(is_host, connected):
+    """Simple lobby screen"""
+    screen.fill(BG_COLOR)
+    role_text = "Hosting lobby..." if is_host else "Waiting to join lobby..."
+    draw_text_center(role_text, title_font, TITLE_COLOR, screen, 120)
+    draw_text_center("Waiting for other player...", info_font, TEXT_COLOR, screen, 200)
+
+    start_btn = draw_button("Start Game", 400, enabled=connected) if is_host else None
+    back_btn = draw_button("Cancel", 500)
+
+    return {
+        "start": start_btn,
+        "back": back_btn
+    }
 
 # --- New Screen: Symbol Selection ---
 def symbol_select_menu():
@@ -172,9 +259,12 @@ def how_to_play_menu():
 
 
 # --- Main Menu Loop ---
-def run_menu(in_progress=False):
-    global menu_state, game_in_progress, selected_mode, selected_symbol_for_game
+def run_menu(in_progress=False, connected=False):
+    from client import Network
+    global menu_state, game_in_progress, selected_mode, selected_symbol_for_game, network
     game_in_progress = in_progress
+    is_hosting = False
+    host_ip = None
     clock = pygame.time.Clock()
 
     while True:
@@ -193,6 +283,10 @@ def run_menu(in_progress=False):
             buttons = symbol_select_menu()
         elif menu_state == "difficulty_select":
             buttons = difficulty_menu()
+        elif menu_state == "multiplayer_select":
+            buttons = multiplayer_menu()
+        elif menu_state == "lobby":
+            buttons = lobby_screen(is_hosting, connected)
 
         # --- Handle Events ---
         for event in pygame.event.get():
@@ -235,6 +329,8 @@ def run_menu(in_progress=False):
                     elif buttons["ai"].collidepoint(event.pos):
                         selected_mode = "ai"
                         menu_state = "symbol_select" # Go to symbol select for AI
+                    elif buttons["online"].collidepoint(event.pos):
+                        menu_state = "multiplayer_select"
                     elif buttons["back"].collidepoint(event.pos):
                         menu_state = "main"
 
@@ -269,6 +365,67 @@ def run_menu(in_progress=False):
                         return ("ai", selected_symbol_for_game, difficulty), settings
                     elif buttons["back"].collidepoint(event.pos):
                         menu_state = "symbol_select"
+
+                elif menu_state == "multiplayer_select":
+                    if buttons["host"].collidepoint(event.pos):
+                        if not network:
+                            network = Network(port=5555, host=True)
+                            threading.Thread(target=network.start_host, daemon=True).start()
+                        print("Game hosted... waiting for client to join.")
+
+                        #known issue: missing host lobby wait screen
+                        #currently the game freezes when it's waiting for a joiner
+
+                        while not network.running:
+                            pass  # or show waiting text in GUI
+                        connected = True
+                        is_hosting = True
+                        print("Is connected: ", connected)
+                        menu_state = "lobby"
+                    elif buttons["join"].collidepoint(event.pos):
+                        is_hosting = False
+
+                        #prompt the user to enter the host IP address
+                        result = enter_address()  # Open GUI input screen
+                        if result["back"]:
+                            menu_state = "multiplayer_select"
+                        else:
+                            host_ip = result["ip"]
+                            if not network:
+                                network = Network(server_ip=host_ip, host=False)
+                                threading.Thread(target=network.connect, daemon=True).start()
+                            print(f"Connecting to host at {host_ip}...")
+                            while not network.running:
+                                pass  # or show connecting text in GUI
+                            connected = True
+                            print("Connected to host!")
+                        menu_state = "lobby"
+                    elif buttons["back"].collidepoint(event.pos):
+                        menu_state = "mode_select"
+
+                elif menu_state == "lobby":
+                    #critical bug:
+                    # when host clicks start, the game doesn't autommatically start for the joiner
+                    # rather the joiner must click to start too
+                    
+                    #critical bug #2:
+                    #if the player clicks on the screen after disconnecting
+                    #the game still returns multiplayer, join, network
+                    #causing the game to go into an infinite loop
+                    if buttons["start"] and buttons["start"].collidepoint(event.pos) and is_hosting:
+                        return ("multiplayer", "host", network), settings
+                    elif buttons["back"].collidepoint(event.pos):
+                        if network:
+                            network.close()
+                            network = None
+                        menu_state = "multiplayer_select"
+                    else:
+                        """Wait for the host to send data to start the game"""
+                        if not connected:
+                            continue # do nothing to avoid infinite loop
+                        return ("multiplayer", "join", network), settings
+                            
+                    
 
         pygame.display.flip()
         clock.tick(60)
